@@ -16,7 +16,6 @@ jobs:
       - name: Descomprimir proyecto ZIP
         run: |
           unzip -q JMA_Montezuma_*.zip -d extracted
-          ls -la extracted
 
       - name: Configurar Java 17
         uses: actions/setup-java@v4
@@ -34,12 +33,19 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Compilar APK Debug
+      - name: Ajustar compatibilidad JVM y Compilar APK
         working-directory: ./extracted
         run: |
           PROJECT_DIR=$(find . -maxdepth 3 -name "settings.gradle*" -printf "%h\n" | head -n 1)
-          echo "Compilando en: $PROJECT_DIR"
           cd "$PROJECT_DIR"
+          
+          # Alinear jvmTarget de Kotlin con Java 1.8 si no está definido
+          if [ -f "app/build.gradle.kts" ]; then
+            printf '\ntasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {\n    kotlinOptions {\n        jvmTarget = "1.8"\n    }\n}\n' >> app/build.gradle.kts
+          elif [ -f "app/build.gradle" ]; then
+            printf '\ntasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {\n    kotlinOptions {\n        jvmTarget = "1.8"\n    }\n}\n' >> app/build.gradle
+          fi
+
           gradle assembleDebug --stacktrace
 
       - name: Guardar APK generado
