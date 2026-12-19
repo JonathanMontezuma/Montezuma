@@ -33,7 +33,7 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Corregir código y Compilar APK
+      - name: Corregir código, poner ícono y Compilar APK
         working-directory: ./extracted
         run: |
           PROJECT_DIR=$(find . -maxdepth 3 -name "settings.gradle*" -printf "%h\n" | head -n 1)
@@ -46,8 +46,20 @@ jobs:
             printf '\ntasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {\n    kotlinOptions {\n        jvmTarget = "1.8"\n    }\n}\n' >> app/build.gradle
           fi
 
-          # 2. Quitar 'private' de CartLine en MainActivity.kt para evitar error de visibilidad
-          find . -name "MainActivity.kt" -exec sed -i 's/private data class CartLine/data class CartLine/g; s/private class CartLine/class CartLine/g' {} +
+          # 2. Exponer clases auxiliares privadas (CartLine, Receipt, etc.)
+          find app/src/main/java -name "*.kt" -exec sed -i -E 's/^private (data class|class|enum class|sealed class)/public \1/g' {} +
+
+          # 3. Configurar el logo JMA Montezuma como ícono oficial de la app
+          LOGO=$(find app/src/main/assets -iname "*logo*.png" | head -n 1)
+          if [ -f "$LOGO" ]; then
+            echo "Aplicando ícono desde: $LOGO"
+            rm -rf app/src/main/res/mipmap-*
+            for density in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+              mkdir -p "app/src/main/res/mipmap-$density"
+              cp "$LOGO" "app/src/main/res/mipmap-$density/ic_launcher.png"
+              cp "$LOGO" "app/src/main/res/mipmap-$density/ic_launcher_round.png"
+            done
+          fi
 
           gradle assembleDebug --stacktrace
 
