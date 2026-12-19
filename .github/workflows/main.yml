@@ -22,7 +22,6 @@ jobs:
             unzip -q "$ZIP_FILE" -d extracted
           fi
 
-          # Si subieron un archivo sin extensión .zip (ej. Montezuma_20261024_09550...), intentar descomprimirlo si es ZIP
           for f in $(find . -maxdepth 1 -type f ! -name "*.yml" ! -name "*.yaml" ! -name "*.md"); do
             if file "$f" 2>/dev/null | grep -qi "zip archive"; then
               echo "Descomprimiendo archivo ZIP detectado: $f"
@@ -63,12 +62,61 @@ jobs:
           APP_NS=${APP_NS:-com.jma.montezuma}
           echo "Namespace detectado: $APP_NS"
 
-          # 2. Exponer clases auxiliares privadas (CartLine, Receipt, etc.)
+          # 2. Alinear Java y Kotlin a JVM 17 (evita error compileDebugKotlin vs compileDebugJavaWithJavac)
+          if [ -f "app/build.gradle.kts" ]; then
+            python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("app/build.gradle.kts")
+          txt = p.read_text(encoding="utf-8")
+          txt = txt.replace("JavaVersion.VERSION_1_8", "JavaVersion.VERSION_17")
+          txt = txt.replace('jvmTarget = "1.8"', 'jvmTarget = "17"')
+          if "kotlinOptions" not in txt and "jvmTarget" not in txt:
+              txt += """
+          android {
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          }
+          tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          """
+          p.write_text(txt, encoding="utf-8")
+          PYEOF
+          elif [ -f "app/build.gradle" ]; then
+            python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path("app/build.gradle")
+          txt = p.read_text(encoding="utf-8")
+          txt = txt.replace("JavaVersion.VERSION_1_8", "JavaVersion.VERSION_17")
+          txt = txt.replace("jvmTarget = '1.8'", "jvmTarget = '17'").replace('jvmTarget = "1.8"', 'jvmTarget = "17"')
+          if "kotlinOptions" not in txt and "jvmTarget" not in txt:
+              txt += """
+          android {
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          }
+          tasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          """
+          p.write_text(txt, encoding="utf-8")
+          PYEOF
+          fi
+
+          # 3. Exponer clases auxiliares privadas (CartLine, Receipt, etc.)
           if [ -d "app/src/main/java" ]; then
             find app/src/main/java -name "*.kt" -exec sed -i -E 's/^private (data class|class|enum class|sealed class)/public \1/g' {} +
           fi
 
-          # 3. Buscar ícono en repo / ZIP (sin fallar si no existe assets/jma_icon.png)
+          # 4. Buscar ícono en repo / ZIP (sin fallar si no existe assets/jma_icon.png)
           ICON_SRC=""
           for candidate in \
             "$GITHUB_WORKSPACE/assets/jma_icon.png" \
@@ -107,7 +155,7 @@ jobs:
           mkdir -p app/src/main/res/drawable
           cp "$ICON_SRC" "app/src/main/res/drawable/jma_logo.png"
 
-          # 4. Generar UI limpia (Login centrado edge-to-edge, Panel agrupado y Config de Recibo)
+          # 5. Generar UI limpia (Login centrado edge-to-edge, Panel agrupado y Config de Recibo)
           APP_NS="$APP_NS" python3 - <<'PYEOF'
           import os
           from pathlib import Path
@@ -116,7 +164,6 @@ jobs:
           pkg_path = Path("app/src/main/java") / Path(*ns.split(".")) / "ui"
           pkg_path.mkdir(parents=True, exist_ok=True)
 
-          # Colores y estilos edge-to-edge (sin franja blanca abajo)
           values_dir = Path("app/src/main/res/values")
           values_dir.mkdir(parents=True, exist_ok=True)
           (values_dir / "jma_theme_colors.xml").write_text("""<?xml version="1.0" encoding="utf-8"?>
@@ -129,7 +176,6 @@ jobs:
           </resources>
           """, encoding="utf-8")
 
-          # Login: todo centrado al medio, edge-to-edge, Usuario y Contraseña separados
           (pkg_path / "JmaLoginScreen.kt").write_text(f"""package {ns}.ui
 
           import androidx.compose.foundation.Image
@@ -255,7 +301,6 @@ jobs:
           }}
           """, encoding="utf-8")
 
-          # Panel principal agrupado (evita barra superior encimada y lista gigante de botones)
           (pkg_path / "JmaDashboardScreen.kt").write_text(f"""package {ns}.ui
 
           import androidx.compose.foundation.background
@@ -385,7 +430,6 @@ jobs:
           }}
           """, encoding="utf-8")
 
-          # Configuración de Recibo / Factura (13 puntos + validación de #total)
           (pkg_path / "ReceiptConfigScreen.kt").write_text(f"""package {ns}.ui
 
           import android.net.Uri
@@ -627,7 +671,7 @@ jobs:
           """, encoding="utf-8")
           PYEOF
 
-          # 5. Compilar usando gradlew si existe
+          # 6. Compilar usando gradlew si existe
           if [ -f "./gradlew" ]; then
             chmod +x ./gradlew
             ./gradlew assembleDebug --stacktrace
