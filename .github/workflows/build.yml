@@ -33,18 +33,21 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Ajustar compatibilidad JVM y Compilar APK
+      - name: Corregir código y Compilar APK
         working-directory: ./extracted
         run: |
           PROJECT_DIR=$(find . -maxdepth 3 -name "settings.gradle*" -printf "%h\n" | head -n 1)
           cd "$PROJECT_DIR"
           
-          # Alinear jvmTarget de Kotlin con Java 1.8 si no está definido
+          # 1. Alinear compatibilidad JVM
           if [ -f "app/build.gradle.kts" ]; then
             printf '\ntasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {\n    kotlinOptions {\n        jvmTarget = "1.8"\n    }\n}\n' >> app/build.gradle.kts
           elif [ -f "app/build.gradle" ]; then
             printf '\ntasks.withType(org.jetbrains.kotlin.gradle.tasks.KotlinCompile).configureEach {\n    kotlinOptions {\n        jvmTarget = "1.8"\n    }\n}\n' >> app/build.gradle
           fi
+
+          # 2. Quitar 'private' de CartLine en MainActivity.kt para evitar error de visibilidad
+          find . -name "MainActivity.kt" -exec sed -i 's/private data class CartLine/data class CartLine/g; s/private class CartLine/class CartLine/g' {} +
 
           gradle assembleDebug --stacktrace
 
