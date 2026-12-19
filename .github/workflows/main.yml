@@ -1,0 +1,654 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Preparar y descomprimir proyecto
+        run: |
+          mkdir -p extracted
+          ZIP_FILE=$(find . -maxdepth 1 -type f -name "*.zip" | head -n 1)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Descomprimiendo ZIP: $ZIP_FILE"
+            unzip -q "$ZIP_FILE" -d extracted
+          fi
+
+          # Si subieron un archivo sin extensión .zip (ej. Montezuma_20261024_09550...), intentar descomprimirlo si es ZIP
+          for f in $(find . -maxdepth 1 -type f ! -name "*.yml" ! -name "*.yaml" ! -name "*.md"); do
+            if file "$f" 2>/dev/null | grep -qi "zip archive"; then
+              echo "Descomprimiendo archivo ZIP detectado: $f"
+              unzip -qo "$f" -d extracted || true
+            fi
+          done
+
+      - name: Configurar Java 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Configurar Android SDK (API 35)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
+
+      - name: Configurar Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Corregir código, UI, Config de Recibo, ícono y Compilar APK
+        run: |
+          PROJECT_DIR=$(find extracted -maxdepth 4 -name "settings.gradle*" -printf "%h\n" | head -n 1)
+          if [ -z "$PROJECT_DIR" ]; then
+            PROJECT_DIR="."
+          fi
+          echo "Proyecto detectado en: $PROJECT_DIR"
+          cd "$PROJECT_DIR"
+
+          # 1. Detectar namespace / package real del proyecto
+          APP_NS=$(grep -oE 'namespace[[:space:]]*=*[[:space:]]*"[^"]+"' app/build.gradle* 2>/dev/null | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$APP_NS" ]; then
+            APP_NS=$(grep -oE 'package="[^"]+"' app/src/main/AndroidManifest.xml 2>/dev/null | head -n 1 | sed -E 's/package="([^"]+)".*/\1/')
+          fi
+          APP_NS=${APP_NS:-com.jma.montezuma}
+          echo "Namespace detectado: $APP_NS"
+
+          # 2. Exponer clases auxiliares privadas (CartLine, Receipt, etc.)
+          if [ -d "app/src/main/java" ]; then
+            find app/src/main/java -name "*.kt" -exec sed -i -E 's/^private (data class|class|enum class|sealed class)/public \1/g' {} +
+          fi
+
+          # 3. Buscar ícono en repo / ZIP (sin fallar si no existe assets/jma_icon.png)
+          ICON_SRC=""
+          for candidate in \
+            "$GITHUB_WORKSPACE/assets/jma_icon.png" \
+            $(find "$GITHUB_WORKSPACE" -maxdepth 2 -type f \( -iname "*jma*.png" -o -iname "*logo*.png" \) 2>/dev/null | head -n 1) \
+            $(find . -type f \( -iname "*jma*.png" -o -iname "*logo*.png" -o -iname "*icon*.png" \) 2>/dev/null | head -n 1)
+          do
+            if [ -n "$candidate" ] && [ -f "$candidate" ]; then
+              ICON_SRC="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$ICON_SRC" ]; then
+            mkdir -p /tmp/jma_fallback
+            ICON_SRC="/tmp/jma_fallback/jma_icon.png"
+            python3 - <<'PYEOF'
+          import base64
+          from pathlib import Path
+          png_1x1_black = base64.b64decode(
+              "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+          )
+          Path("/tmp/jma_fallback/jma_icon.png").write_bytes(png_1x1_black)
+          PYEOF
+            echo "Aviso: no se encontró PNG de ícono; usando respaldo en /tmp."
+          else
+            echo "Usando ícono desde: $ICON_SRC"
+          fi
+
+          rm -rf app/src/main/res/mipmap-*
+          for density in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+            mkdir -p "app/src/main/res/mipmap-$density"
+            cp "$ICON_SRC" "app/src/main/res/mipmap-$density/ic_launcher.png"
+            cp "$ICON_SRC" "app/src/main/res/mipmap-$density/ic_launcher_round.png"
+            cp "$ICON_SRC" "app/src/main/res/mipmap-$density/ic_launcher_foreground.png"
+          done
+          mkdir -p app/src/main/res/drawable
+          cp "$ICON_SRC" "app/src/main/res/drawable/jma_logo.png"
+
+          # 4. Generar UI limpia (Login centrado edge-to-edge, Panel agrupado y Config de Recibo)
+          APP_NS="$APP_NS" python3 - <<'PYEOF'
+          import os
+          from pathlib import Path
+
+          ns = os.environ["APP_NS"]
+          pkg_path = Path("app/src/main/java") / Path(*ns.split(".")) / "ui"
+          pkg_path.mkdir(parents=True, exist_ok=True)
+
+          # Colores y estilos edge-to-edge (sin franja blanca abajo)
+          values_dir = Path("app/src/main/res/values")
+          values_dir.mkdir(parents=True, exist_ok=True)
+          (values_dir / "jma_theme_colors.xml").write_text("""<?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="jma_bg_black">#090A0D</color>
+              <color name="jma_surface_dark">#121418</color>
+              <color name="jma_field_bg">#282C33</color>
+              <color name="jma_blue_primary">#0B63F6</color>
+              <color name="jma_text_primary">#F3F4F6</color>
+          </resources>
+          """, encoding="utf-8")
+
+          # Login: todo centrado al medio, edge-to-edge, Usuario y Contraseña separados
+          (pkg_path / "JmaLoginScreen.kt").write_text(f"""package {ns}.ui
+
+          import androidx.compose.foundation.Image
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.layout.ContentScale
+          import androidx.compose.ui.res.painterResource
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.input.PasswordVisualTransformation
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import {ns}.R
+
+          @Composable
+          fun JmaLoginScreen(
+              onLoginClick: (usuario: String, contrasena: String) -> Unit
+          ) {{
+              var usuario by remember {{ mutableStateOf("") }}
+              var contrasena by remember {{ mutableStateOf("") }}
+
+              Box(
+                  modifier = Modifier
+                      .fillMaxSize()
+                      .background(Color(0xFF090A0D))
+                      .statusBarsPadding()
+                      .navigationBarsPadding()
+                      .verticalScroll(rememberScrollState())
+                      .padding(horizontal = 20.dp, vertical = 32.dp),
+                  contentAlignment = Alignment.Center
+              ) {{
+                  Column(
+                      modifier = Modifier
+                          .fillMaxWidth()
+                          .widthIn(max = 440.dp)
+                          .background(Color(0xFF121418), RoundedCornerShape(20.dp))
+                          .padding(horizontal = 24.dp, vertical = 32.dp),
+                      horizontalAlignment = Alignment.CenterHorizontally
+                  ) {{
+                      Image(
+                          painter = painterResource(id = R.drawable.jma_logo),
+                          contentDescription = "JMA",
+                          contentScale = ContentScale.Fit,
+                          modifier = Modifier
+                              .height(72.dp)
+                              .fillMaxWidth(0.75f)
+                      )
+                      Spacer(modifier = Modifier.height(10.dp))
+                      Text(
+                          text = "Montezuma",
+                          color = Color(0xFFF3F4F6),
+                          fontSize = 30.sp
+                      )
+                      Spacer(modifier = Modifier.height(28.dp))
+
+                      Text(
+                          text = "Usuario",
+                          color = Color(0xFFF3F4F6),
+                          fontSize = 14.sp,
+                          modifier = Modifier.fillMaxWidth()
+                      )
+                      Spacer(modifier = Modifier.height(6.dp))
+                      OutlinedTextField(
+                          value = usuario,
+                          onValueChange = {{ usuario = it }},
+                          singleLine = true,
+                          placeholder = {{ Text("Ingrese su usuario", color = Color(0xFF8E95A0)) }},
+                          shape = RoundedCornerShape(12.dp),
+                          colors = OutlinedTextFieldDefaults.colors(
+                              focusedContainerColor = Color(0xFF282C33),
+                              unfocusedContainerColor = Color(0xFF282C33),
+                              focusedTextColor = Color.White,
+                              unfocusedTextColor = Color.White
+                          ),
+                          modifier = Modifier.fillMaxWidth()
+                      )
+
+                      Spacer(modifier = Modifier.height(18.dp))
+
+                      Text(
+                          text = "Contraseña",
+                          color = Color(0xFFF3F4F6),
+                          fontSize = 14.sp,
+                          modifier = Modifier.fillMaxWidth()
+                      )
+                      Spacer(modifier = Modifier.height(6.dp))
+                      OutlinedTextField(
+                          value = contrasena,
+                          onValueChange = {{ contrasena = it }},
+                          singleLine = true,
+                          visualTransformation = PasswordVisualTransformation(),
+                          placeholder = {{ Text("Ingrese su contraseña", color = Color(0xFF8E95A0)) }},
+                          shape = RoundedCornerShape(12.dp),
+                          colors = OutlinedTextFieldDefaults.colors(
+                              focusedContainerColor = Color(0xFF282C33),
+                              unfocusedContainerColor = Color(0xFF282C33),
+                              focusedTextColor = Color.White,
+                              unfocusedTextColor = Color.White
+                          ),
+                          modifier = Modifier.fillMaxWidth()
+                      )
+
+                      Spacer(modifier = Modifier.height(24.dp))
+                      Button(
+                          onClick = {{ onLoginClick(usuario.trim(), contrasena) }},
+                          shape = RoundedCornerShape(12.dp),
+                          colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0B63F6)),
+                          modifier = Modifier
+                              .fillMaxWidth()
+                              .height(54.dp)
+                      ) {{
+                          Text("INICIAR SESIÓN", color = Color.White, fontWeight = FontWeight.SemiBold)
+                      }}
+                  }}
+              }}
+          }}
+          """, encoding="utf-8")
+
+          # Panel principal agrupado (evita barra superior encimada y lista gigante de botones)
+          (pkg_path / "JmaDashboardScreen.kt").write_text(f"""package {ns}.ui
+
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.Composable
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+
+          data class DashboardCallbacks(
+              val onNewSale: () -> Unit,
+              val onNewCustomer: () -> Unit,
+              val onProducts: () -> Unit,
+              val onInventory: () -> Unit,
+              val onStaff: () -> Unit,
+              val onSales: () -> Unit,
+              val onReports: () -> Unit,
+              val onCashRegister: () -> Unit,
+              val onReceiptConfig: () -> Unit,
+              val onPrinter: () -> Unit,
+              val onDeviceInfo: () -> Unit,
+              val onLogout: () -> Unit
+          )
+
+          @Composable
+          fun JmaDashboardScreen(
+              sessionUser: String,
+              roleLabel: String,
+              callbacks: DashboardCallbacks
+          ) {{
+              Column(
+                  modifier = Modifier
+                      .fillMaxSize()
+                      .background(Color(0xFF090A0D))
+                      .statusBarsPadding()
+                      .navigationBarsPadding()
+                      .verticalScroll(rememberScrollState())
+                      .padding(16.dp),
+                  verticalArrangement = Arrangement.spacedBy(14.dp)
+              ) {{
+                  Column(
+                      modifier = Modifier
+                          .fillMaxWidth()
+                          .background(Color(0xFF121418), RoundedCornerShape(16.dp))
+                          .padding(16.dp)
+                  ) {{
+                      Text("JMA MONTEZUMA", color = Color(0xFF2979FF), fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                      Spacer(Modifier.height(4.dp))
+                      Text("Sesión: \$sessionUser · \$roleLabel", color = Color(0xFFB8C0CC), fontSize = 13.sp)
+                      Spacer(Modifier.height(12.dp))
+                      Button(
+                          onClick = callbacks.onNewSale,
+                          colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0B63F6)),
+                          shape = RoundedCornerShape(12.dp),
+                          modifier = Modifier.fillMaxWidth().height(48.dp)
+                      ) {{
+                          Text("+ NUEVA VENTA", color = Color.White, fontWeight = FontWeight.SemiBold)
+                      }}
+                  }}
+
+                  SectionCard("Operación") {{
+                      MenuRow("Registrar cliente", callbacks.onNewCustomer)
+                      MenuRow("Productos · Agregar", callbacks.onProducts)
+                      MenuRow("Inventario · Existencias", callbacks.onInventory)
+                      MenuRow("Personal · Gestionar vendedores", callbacks.onStaff)
+                  }}
+
+                  SectionCard("Ventas y caja") {{
+                      MenuRow("Ventas y comprobantes", callbacks.onSales)
+                      MenuRow("Informes · Ventas por período", callbacks.onReports)
+                      MenuRow("Caja · Cierre y arqueo", callbacks.onCashRegister)
+                  }}
+
+                  SectionCard("Configuración") {{
+                      MenuRow("Configuración de recibo / factura", callbacks.onReceiptConfig)
+                      MenuRow("Impresora Bluetooth 58 mm", callbacks.onPrinter)
+                      MenuRow("Detalles del dispositivo", callbacks.onDeviceInfo)
+                      MenuRow("Cerrar sesión", callbacks.onLogout, textColor = Color(0xFFFF6B6B))
+                  }}
+              }}
+          }}
+
+          @Composable
+          private fun SectionCard(title: String, content: @Composable ColumnScope.() -> Unit) {{
+              Column(
+                  modifier = Modifier
+                      .fillMaxWidth()
+                      .background(Color(0xFF121418), RoundedCornerShape(16.dp))
+                      .padding(vertical = 10.dp)
+              ) {{
+                  Text(
+                      text = title.uppercase(),
+                      color = Color(0xFF8E95A0),
+                      fontSize = 12.sp,
+                      fontWeight = FontWeight.SemiBold,
+                      modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                  )
+                  content()
+              }}
+          }}
+
+          @Composable
+          private fun MenuRow(
+              label: String,
+              onClick: () -> Unit,
+              textColor: Color = Color(0xFFF3F4F6)
+          ) {{
+              Row(
+                  modifier = Modifier
+                      .fillMaxWidth()
+                      .clickable(onClick = onClick)
+                      .padding(horizontal = 16.dp, vertical = 13.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.SpaceBetween
+              ) {{
+                  Text(label, color = textColor, fontSize = 15.sp)
+                  Text("›", color = Color(0xFF6B7280), fontSize = 20.sp)
+              }}
+          }}
+          """, encoding="utf-8")
+
+          # Configuración de Recibo / Factura (13 puntos + validación de #total)
+          (pkg_path / "ReceiptConfigScreen.kt").write_text(f"""package {ns}.ui
+
+          import android.net.Uri
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material.icons.Icons
+          import androidx.compose.material.icons.filled.Close
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+
+          enum class ItemSortOrder {{ NAME, ADDED_ORDER }}
+
+          data class ReceiptConfig(
+              val businessName: String = "SUPER JMA",
+              val address: String = "",
+              val taxIdGstin: String = "",
+              val businessLogoUri: String? = null,
+              val showBusinessLogo: Boolean = true,
+              val showMrpInGraphicMode: Boolean = true,
+              val listPriceLabel: String = "Precio de etiqueta",
+              val showUnitPrice: Boolean = true,
+              val showAmountSaved: Boolean = true,
+              val amountSavedTemplate: String = "Estimado cliente, te ahorraste #total en esta compra.",
+              val showCashierName: Boolean = true,
+              val thankYouNote: String = "¡Estimado cliente, agradecemos su visita!",
+              val showChangeAmount: Boolean = true,
+              val showPaymentDetails: Boolean = true,
+              val sortItemsBy: ItemSortOrder = ItemSortOrder.NAME,
+              val smsEmailSubjectTemplate: String = "Comprobante JMA Montezuma por #total"
+          ) {{
+              fun formatTemplateWithTotal(totalFormatted: String): String =
+                  smsEmailSubjectTemplate.replace("#total", totalFormatted, ignoreCase = true)
+          }}
+
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable
+          fun ReceiptConfigScreen(
+              initialConfig: ReceiptConfig,
+              onClose: () -> Unit,
+              onSave: (ReceiptConfig) -> Unit
+          ) {{
+              var state by remember {{ mutableStateOf(initialConfig) }}
+              var templateError by remember {{ mutableStateOf<String?>(null) }}
+
+              val logoPicker = rememberLauncherForActivityResult(
+                  contract = ActivityResultContracts.GetContent()
+              ) {{ uri: Uri? ->
+                  if (uri != null) {{
+                      state = state.copy(businessLogoUri = uri.toString(), showBusinessLogo = true)
+                  }}
+              }}
+
+              Scaffold(
+                  topBar = {{
+                      TopAppBar(
+                          title = {{ Text("CONFIGURACIÓN DE RECIBO", color = Color.White, fontWeight = FontWeight.Bold) }},
+                          navigationIcon = {{
+                              IconButton(onClick = onClose) {{
+                                  Icon(Icons.Default.Close, contentDescription = "Cerrar", tint = Color.White)
+                              }}
+                          }},
+                          actions = {{
+                              TextButton(onClick = {{
+                                  if (!state.smsEmailSubjectTemplate.contains("#total", ignoreCase = true)) {{
+                                      templateError = "Es obligatorio incluir #total en la plantilla."
+                                  }} else {{
+                                      templateError = null
+                                      onSave(state)
+                                  }}
+                              }}) {{
+                                  Text("GUARDAR", color = Color.White, fontWeight = FontWeight.Bold)
+                              }}
+                          }},
+                          colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF2F6FED))
+                      )
+                  }},
+                  containerColor = Color(0xFFECEFF3)
+              ) {{ padding ->
+                  Column(
+                      modifier = Modifier
+                          .fillMaxSize()
+                          .padding(padding)
+                          .verticalScroll(rememberScrollState())
+                          .padding(12.dp),
+                      verticalArrangement = Arrangement.spacedBy(12.dp)
+                  ) {{
+                      Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {{
+                          Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {{
+                              OutlinedTextField(
+                                  value = state.businessName,
+                                  onValueChange = {{ state = state.copy(businessName = it) }},
+                                  label = {{ Text("1. Nombre del negocio *") }},
+                                  modifier = Modifier.fillMaxWidth()
+                              )
+                              OutlinedTextField(
+                                  value = state.address,
+                                  onValueChange = {{ state = state.copy(address = it) }},
+                                  label = {{ Text("2. Dirección") }},
+                                  modifier = Modifier.fillMaxWidth()
+                              )
+                              OutlinedTextField(
+                                  value = state.taxIdGstin,
+                                  onValueChange = {{ state = state.copy(taxIdGstin = it) }},
+                                  label = {{ Text("3. Número de impuestos o título (GSTIN)") }},
+                                  modifier = Modifier.fillMaxWidth()
+                              )
+                          }}
+                      }}
+
+                      Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {{
+                          Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {{
+                              Text("4. Logo del negocio", fontWeight = FontWeight.SemiBold)
+                              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {{
+                                  Button(onClick = {{ logoPicker.launch("image/*") }}) {{
+                                      Text(if (state.businessLogoUri == null) "Subir logo" else "Cambiar logo")
+                                  }}
+                                  if (state.businessLogoUri != null) {{
+                                      OutlinedButton(onClick = {{ state = state.copy(businessLogoUri = null) }}) {{
+                                          Text("Eliminar")
+                                      }}
+                                  }}
+                              }}
+                              SwitchRow("Mostrar logo en el recibo", state.showBusinessLogo) {{
+                                  state = state.copy(showBusinessLogo = it)
+                              }}
+                          }}
+                      }}
+
+                      Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {{
+                          Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {{
+                              SwitchRow(
+                                  "5. Mostrar precio de lista (MRP) - solo impresión gráfica",
+                                  state.showMrpInGraphicMode
+                              ) {{ state = state.copy(showMrpInGraphicMode = it) }}
+                              OutlinedTextField(
+                                  value = state.listPriceLabel,
+                                  onValueChange = {{ state = state.copy(listPriceLabel = it) }},
+                                  label = {{ Text("Etiqueta de precio de lista") }},
+                                  modifier = Modifier.fillMaxWidth()
+                              )
+                              SwitchRow("6. Mostrar precio unitario en el recibo", state.showUnitPrice) {{
+                                  state = state.copy(showUnitPrice = it)
+                              }}
+                              SwitchRow("7. Mostrar dinero ahorrado (#total)", state.showAmountSaved) {{
+                                  state = state.copy(showAmountSaved = it)
+                              }}
+                              OutlinedTextField(
+                                  value = state.amountSavedTemplate,
+                                  onValueChange = {{ state = state.copy(amountSavedTemplate = it) }},
+                                  label = {{ Text("Plantilla de ahorro (#total)") }},
+                                  modifier = Modifier.fillMaxWidth()
+                              )
+                              SwitchRow("8. Mostrar nombre del cajero", state.showCashierName) {{
+                                  state = state.copy(showCashierName = it)
+                              }}
+                              OutlinedTextField(
+                                  value = state.thankYouNote,
+                                  onValueChange = {{ state = state.copy(thankYouNote = it) }},
+                                  label = {{ Text("9. Nota de agradecimiento") }},
+                                  modifier = Modifier.fillMaxWidth()
+                              )
+                              SwitchRow("10. Mostrar devolución de cambio", state.showChangeAmount) {{
+                                  state = state.copy(showChangeAmount = it)
+                              }}
+                              SwitchRow("11. Mostrar detalles del pago", state.showPaymentDetails) {{
+                                  state = state.copy(showPaymentDetails = it)
+                              }}
+                          }}
+                      }}
+
+                      Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {{
+                          Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {{
+                              Text("12. Ordenar artículos", fontWeight = FontWeight.SemiBold)
+                              Row(verticalAlignment = Alignment.CenterVertically) {{
+                                  RadioButton(
+                                      selected = state.sortItemsBy == ItemSortOrder.NAME,
+                                      onClick = {{ state = state.copy(sortItemsBy = ItemSortOrder.NAME) }}
+                                  )
+                                  Text("Por nombre")
+                                  Spacer(Modifier.width(16.dp))
+                                  RadioButton(
+                                      selected = state.sortItemsBy == ItemSortOrder.ADDED_ORDER,
+                                      onClick = {{ state = state.copy(sortItemsBy = ItemSortOrder.ADDED_ORDER) }}
+                                  )
+                                  Text("Pedido agregado")
+                              }}
+                          }}
+                      }}
+
+                      Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {{
+                          Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {{
+                              Text("13. Plantilla de SMS / correo (asunto)", fontWeight = FontWeight.SemiBold)
+                              OutlinedTextField(
+                                  value = state.smsEmailSubjectTemplate,
+                                  onValueChange = {{
+                                      state = state.copy(smsEmailSubjectTemplate = it)
+                                      templateError = null
+                                  }},
+                                  isError = templateError != null,
+                                  supportingText = {{
+                                      Text(
+                                          templateError ?: "* Obligatorio incluir #total.",
+                                          color = if (templateError != null) MaterialTheme.colorScheme.error else Color.Gray
+                                      )
+                                  }},
+                                  shape = RoundedCornerShape(8.dp),
+                                  modifier = Modifier.fillMaxWidth()
+                              )
+                          }}
+                      }}
+                  }}
+              }}
+          }}
+
+          @Composable
+          private fun SwitchRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {{
+              Row(
+                  modifier = Modifier
+                      .fillMaxWidth()
+                      .background(Color(0xFFF8FAFC), RoundedCornerShape(8.dp))
+                      .padding(horizontal = 12.dp, vertical = 6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.SpaceBetween
+              ) {{
+                  Text(label, modifier = Modifier.weight(1f).padding(end = 8.dp))
+                  Switch(checked = checked, onCheckedChange = onCheckedChange)
+              }}
+          }}
+          """, encoding="utf-8")
+          PYEOF
+
+          # 5. Compilar usando gradlew si existe
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew assembleDebug --stacktrace
+          else
+            gradle assembleDebug --stacktrace
+          fi
+
+      - name: Preparar y verificar APK generado
+        run: |
+          APK_PATH=$(find extracted -path "*/build/outputs/apk/debug/*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "No se encontró ningún APK debug generado."
+            exit 1
+          fi
+          mkdir -p artifacts
+          cp "$APK_PATH" "artifacts/JMA-Montezuma-v0.7.1-debug.apk"
+          ls -lh artifacts/
+
+      - name: Guardar APK generado
+        uses: actions/upload-artifact@v4
+        with:
+          name: JMA-Montezuma-v0.7.1-debug
+          path: artifacts/JMA-Montezuma-v0.7.1-debug.apk
+          if-no-files-found: error
