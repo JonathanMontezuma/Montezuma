@@ -33,12 +33,18 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Corregir código, poner ícono y Compilar APK
-        working-directory: ./extracted
+      - name: Corregir código, aplicar Login, Config de Recibo, ícono y Compilar APK
         run: |
-          PROJECT_DIR=$(find . -maxdepth 3 -name "settings.gradle*" -printf "%h\n" | head -n 1)
+          ICON_SRC="$GITHUB_WORKSPACE/assets/jma_icon.png"
+          if [ ! -f "$ICON_SRC" ]; then
+            echo "No se encontró $ICON_SRC. Sube el ícono a assets/jma_icon.png en el repo."
+            exit 1
+          fi
+
+          PROJECT_DIR=$(find extracted -maxdepth 4 -name "settings.gradle*" -printf "%h\n" | head -n 1)
+          echo "Proyecto detectado en: $PROJECT_DIR"
           cd "$PROJECT_DIR"
-          
+
           # 1. Alinear compatibilidad JVM
           if [ -f "app/build.gradle.kts" ]; then
             printf '\ntasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {\n    kotlinOptions {\n        jvmTarget = "1.8"\n    }\n}\n' >> app/build.gradle.kts
@@ -49,22 +55,426 @@ jobs:
           # 2. Exponer clases auxiliares privadas (CartLine, Receipt, etc.)
           find app/src/main/java -name "*.kt" -exec sed -i -E 's/^private (data class|class|enum class|sealed class)/public \1/g' {} +
 
-          # 3. Configurar el logo JMA Montezuma como ícono oficial de la app
-          LOGO=$(find app/src/main/assets -iname "*logo*.png" | head -n 1)
-          if [ -f "$LOGO" ]; then
-            echo "Aplicando ícono desde: $LOGO"
-            rm -rf app/src/main/res/mipmap-*
-            for density in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
-              mkdir -p "app/src/main/res/mipmap-$density"
-              cp "$LOGO" "app/src/main/res/mipmap-$density/ic_launcher.png"
-              cp "$LOGO" "app/src/main/res/mipmap-$density/ic_launcher_round.png"
-            done
-          fi
+          # 3. Aplicar ícono oficial JMA a mipmap y drawable
+          rm -rf app/src/main/res/mipmap-*
+          for density in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
+            mkdir -p "app/src/main/res/mipmap-$density"
+            cp "$ICON_SRC" "app/src/main/res/mipmap-$density/ic_launcher.png"
+            cp "$ICON_SRC" "app/src/main/res/mipmap-$density/ic_launcher_round.png"
+            cp "$ICON_SRC" "app/src/main/res/mipmap-$density/ic_launcher_foreground.png"
+          done
+
+          mkdir -p app/src/main/res/drawable
+          cp "$ICON_SRC" "app/src/main/res/drawable/jma_logo.png"
+
+          # 4. Generar Login centrado (JMA + Montezuma + Usuario/Contraseña al centro) y Configuración de Recibo
+          python3 - <<'PYEOF'
+          from pathlib import Path
+
+          app_root = Path("app/src/main/java/com/jma/montezuma/ui")
+          app_root.mkdir(parents=True, exist_ok=True)
+
+          # Pantalla de inicio de sesión: todo centrado al medio, nada pegado arriba
+          (app_root / "JmaLoginScreen.kt").write_text("""package com.jma.montezuma.ui
+
+          import androidx.compose.foundation.Image
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.layout.ContentScale
+          import androidx.compose.ui.res.painterResource
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.input.PasswordVisualTransformation
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import com.jma.montezuma.R
+
+          @Composable
+          fun JmaLoginScreen(
+              onLoginClick: (usuario: String, contrasena: String) -> Unit
+          ) {
+              var usuario by remember { mutableStateOf("") }
+              var contrasena by remember { mutableStateOf("") }
+
+              Box(
+                  modifier = Modifier
+                      .fillMaxSize()
+                      .background(Color(0xFF090A0D))
+                      .statusBarsPadding()
+                      .navigationBarsPadding()
+                      .verticalScroll(rememberScrollState())
+                      .padding(horizontal = 20.dp, vertical = 32.dp),
+                  contentAlignment = Alignment.Center
+              ) {
+                  Column(
+                      modifier = Modifier
+                          .fillMaxWidth()
+                          .widthIn(max = 440.dp)
+                          .background(Color(0xFF121418), RoundedCornerShape(20.dp))
+                          .padding(horizontal = 24.dp, vertical = 32.dp),
+                      horizontalAlignment = Alignment.CenterHorizontally
+                  ) {
+                      Image(
+                          painter = painterResource(id = R.drawable.jma_logo),
+                          contentDescription = "JMA",
+                          contentScale = ContentScale.Fit,
+                          modifier = Modifier
+                              .height(72.dp)
+                              .fillMaxWidth(0.75f)
+                      )
+                      Spacer(modifier = Modifier.height(10.dp))
+                      Text(
+                          text = "Montezuma",
+                          color = Color(0xFFF3F4F6),
+                          fontSize = 30.sp,
+                          fontWeight = FontWeight.Normal
+                      )
+                      Spacer(modifier = Modifier.height(28.dp))
+
+                      Text(
+                          text = "Usuario",
+                          color = Color(0xFFF3F4F6),
+                          fontSize = 15.sp,
+                          modifier = Modifier.fillMaxWidth()
+                      )
+                      Spacer(modifier = Modifier.height(8.dp))
+                      OutlinedTextField(
+                          value = usuario,
+                          onValueChange = { usuario = it },
+                          singleLine = true,
+                          placeholder = { Text("Ingrese su usuario", color = Color(0xFF8E95A0)) },
+                          shape = RoundedCornerShape(12.dp),
+                          colors = OutlinedTextFieldDefaults.colors(
+                              focusedContainerColor = Color(0xFF282C33),
+                              unfocusedContainerColor = Color(0xFF282C33),
+                              focusedBorderColor = Color(0xFF4A5568),
+                              unfocusedBorderColor = Color(0xFF3A3F47),
+                              focusedTextColor = Color.White,
+                              unfocusedTextColor = Color.White
+                          ),
+                          modifier = Modifier.fillMaxWidth()
+                      )
+
+                      Spacer(modifier = Modifier.height(18.dp))
+                      Text(
+                          text = "Contraseña",
+                          color = Color(0xFFF3F4F6),
+                          fontSize = 15.sp,
+                          modifier = Modifier.fillMaxWidth()
+                      )
+                      Spacer(modifier = Modifier.height(8.dp))
+                      OutlinedTextField(
+                          value = contrasena,
+                          onValueChange = { contrasena = it },
+                          singleLine = true,
+                          visualTransformation = PasswordVisualTransformation(),
+                          placeholder = { Text("Ingrese su contraseña", color = Color(0xFF8E95A0)) },
+                          shape = RoundedCornerShape(12.dp),
+                          colors = OutlinedTextFieldDefaults.colors(
+                              focusedContainerColor = Color(0xFF282C33),
+                              unfocusedContainerColor = Color(0xFF282C33),
+                              focusedBorderColor = Color(0xFF4A5568),
+                              unfocusedBorderColor = Color(0xFF3A3F47),
+                              focusedTextColor = Color.White,
+                              unfocusedTextColor = Color.White
+                          ),
+                          modifier = Modifier.fillMaxWidth()
+                      )
+
+                      Spacer(modifier = Modifier.height(22.dp))
+                      Button(
+                          onClick = { onLoginClick(usuario.trim(), contrasena) },
+                          shape = RoundedCornerShape(12.dp),
+                          colors = ButtonDefaults.buttonColors(
+                              containerColor = Color(0xFF0B63F6),
+                              contentColor = Color.White
+                          ),
+                          modifier = Modifier
+                              .fillMaxWidth()
+                              .height(54.dp)
+                      ) {
+                          Text(
+                              text = "INICIAR SESIÓN",
+                              fontWeight = FontWeight.SemiBold,
+                              letterSpacing = 0.8.sp
+                          )
+                      }
+                  }
+              }
+          }
+          """, encoding="utf-8")
+
+          # Modelo y pantalla de Configuración de Recibo / Factura (13 puntos)
+          (app_root / "ReceiptConfigScreen.kt").write_text("""package com.jma.montezuma.ui
+
+          import android.net.Uri
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material.icons.Icons
+          import androidx.compose.material.icons.filled.Close
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+
+          enum class ItemSortOrder { NAME, ADDED_ORDER }
+
+          data class ReceiptConfig(
+              val businessName: String = "SUPER JMA",
+              val address: String = "",
+              val taxIdGstin: String = "",
+              val businessLogoUri: String? = null,
+              val showBusinessLogo: Boolean = true,
+              val showMrpInGraphicMode: Boolean = true,
+              val listPriceLabel: String = "Precio de etiqueta",
+              val showUnitPrice: Boolean = true,
+              val showAmountSaved: Boolean = true,
+              val amountSavedTemplate: String = "Estimado cliente, te ahorraste #total en esta compra.",
+              val showCashierName: Boolean = true,
+              val thankYouNote: String = "¡Estimado cliente, agradecemos su visita!",
+              val showChangeAmount: Boolean = true,
+              val showPaymentDetails: Boolean = true,
+              val sortItemsBy: ItemSortOrder = ItemSortOrder.NAME,
+              val smsEmailSubjectTemplate: String = "Comprobante JMA Montezuma por #total"
+          ) {
+              fun formatTemplateWithTotal(totalFormatted: String): String =
+                  smsEmailSubjectTemplate.replace("#total", totalFormatted, ignoreCase = true)
+          }
+
+          @OptIn(ExperimentalMaterial3Api::class)
+          @Composable
+          fun ReceiptConfigScreen(
+              initialConfig: ReceiptConfig,
+              onClose: () -> Unit,
+              onSave: (ReceiptConfig) -> Unit
+          ) {
+              var state by remember { mutableStateOf(initialConfig) }
+              var templateError by remember { mutableStateOf<String?>(null) }
+
+              val logoPicker = rememberLauncherForActivityResult(
+                  contract = ActivityResultContracts.GetContent()
+              ) { uri: Uri? ->
+                  if (uri != null) {
+                      state = state.copy(businessLogoUri = uri.toString(), showBusinessLogo = true)
+                  }
+              }
+
+              Scaffold(
+                  topBar = {
+                      TopAppBar(
+                          title = { Text("CONFIGURACIÓN DE RECIBO", color = Color.White, fontWeight = FontWeight.Bold) },
+                          navigationIcon = {
+                              IconButton(onClick = onClose) {
+                                  Icon(Icons.Default.Close, contentDescription = "Cerrar", tint = Color.White)
+                              }
+                          },
+                          actions = {
+                              TextButton(onClick = {
+                                  if (!state.smsEmailSubjectTemplate.contains("#total", ignoreCase = true)) {
+                                      templateError = "Es obligatorio incluir #total en la plantilla."
+                                  } else {
+                                      templateError = null
+                                      onSave(state)
+                                  }
+                              }) {
+                                  Text("GUARDAR", color = Color.White, fontWeight = FontWeight.Bold)
+                              }
+                          },
+                          colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF2F6FED))
+                      )
+                  },
+                  containerColor = Color(0xFFECEFF3)
+              ) { padding ->
+                  Column(
+                      modifier = Modifier
+                          .fillMaxSize()
+                          .padding(padding)
+                          .verticalScroll(rememberScrollState())
+                          .padding(12.dp),
+                      verticalArrangement = Arrangement.spacedBy(12.dp)
+                  ) {
+                      // 1, 2, 3: Nombre, Dirección, Impuesto/GSTIN
+                      Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                          Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                              OutlinedTextField(
+                                  value = state.businessName,
+                                  onValueChange = { state = state.copy(businessName = it) },
+                                  label = { Text("1. Nombre del negocio *") },
+                                  modifier = Modifier.fillMaxWidth()
+                              )
+                              OutlinedTextField(
+                                  value = state.address,
+                                  onValueChange = { state = state.copy(address = it) },
+                                  label = { Text("2. Dirección") },
+                                  modifier = Modifier.fillMaxWidth()
+                              )
+                              OutlinedTextField(
+                                  value = state.taxIdGstin,
+                                  onValueChange = { state = state.copy(taxIdGstin = it) },
+                                  label = { Text("3. Número de impuestos o título (GSTIN)") },
+                                  modifier = Modifier.fillMaxWidth()
+                              )
+                          }
+                      }
+
+                      // 4: Subir logo del negocio
+                      Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                          Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                              Text("4. Logo del negocio", fontWeight = FontWeight.SemiBold)
+                              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                  Button(onClick = { logoPicker.launch("image/*") }) {
+                                      Text(if (state.businessLogoUri == null) "Subir logo" else "Cambiar logo")
+                                  }
+                                  if (state.businessLogoUri != null) {
+                                      OutlinedButton(onClick = { state = state.copy(businessLogoUri = null) }) {
+                                          Text("Eliminar")
+                                      }
+                                  }
+                              }
+                              SwitchRow("Mostrar logo en el recibo", state.showBusinessLogo) {
+                                  state = state.copy(showBusinessLogo = it)
+                              }
+                          }
+                      }
+
+                      // 5, 6, 7, 8, 9, 10, 11: Opciones del recibo
+                      Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                          Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                              SwitchRow(
+                                  "5. Mostrar precio de lista (MRP / Precio de etiqueta) - solo impresión gráfica",
+                                  state.showMrpInGraphicMode
+                              ) { state = state.copy(showMrpInGraphicMode = it) }
+                              OutlinedTextField(
+                                  value = state.listPriceLabel,
+                                  onValueChange = { state = state.copy(listPriceLabel = it) },
+                                  label = { Text("Etiqueta de precio de lista") },
+                                  modifier = Modifier.fillMaxWidth()
+                              )
+                              SwitchRow("6. Mostrar precio unitario en el recibo", state.showUnitPrice) {
+                                  state = state.copy(showUnitPrice = it)
+                              }
+                              SwitchRow("7. Mostrar dinero ahorrado por el cliente (#total)", state.showAmountSaved) {
+                                  state = state.copy(showAmountSaved = it)
+                              }
+                              OutlinedTextField(
+                                  value = state.amountSavedTemplate,
+                                  onValueChange = { state = state.copy(amountSavedTemplate = it) },
+                                  label = { Text("Plantilla de ahorro (#total)") },
+                                  modifier = Modifier.fillMaxWidth()
+                              )
+                              SwitchRow("8. Mostrar el nombre del cajero", state.showCashierName) {
+                                  state = state.copy(showCashierName = it)
+                              }
+                              OutlinedTextField(
+                                  value = state.thankYouNote,
+                                  onValueChange = { state = state.copy(thankYouNote = it) },
+                                  label = { Text("9. Nota de agradecimiento") },
+                                  modifier = Modifier.fillMaxWidth()
+                              )
+                              SwitchRow("10. Mostrar monto de devolución de cambio", state.showChangeAmount) {
+                                  state = state.copy(showChangeAmount = it)
+                              }
+                              SwitchRow("11. Mostrar detalles del pago en el recibo", state.showPaymentDetails) {
+                                  state = state.copy(showPaymentDetails = it)
+                              }
+                          }
+                      }
+
+                      // 12: Ordenar artículos por nombre
+                      Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                          Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                              Text("12. Ordenar artículos", fontWeight = FontWeight.SemiBold)
+                              Row(verticalAlignment = Alignment.CenterVertically) {
+                                  RadioButton(
+                                      selected = state.sortItemsBy == ItemSortOrder.NAME,
+                                      onClick = { state = state.copy(sortItemsBy = ItemSortOrder.NAME) }
+                                  )
+                                  Text("Por nombre")
+                                  Spacer(Modifier.width(16.dp))
+                                  RadioButton(
+                                      selected = state.sortItemsBy == ItemSortOrder.ADDED_ORDER,
+                                      onClick = { state = state.copy(sortItemsBy = ItemSortOrder.ADDED_ORDER) }
+                                  )
+                                  Text("Pedido agregado")
+                              }
+                          }
+                      }
+
+                      // 13: Plantilla SMS / correo (asunto) con #total obligatorio
+                      Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                          Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                              Text("13. Plantilla de SMS / correo (asunto)", fontWeight = FontWeight.SemiBold)
+                              OutlinedTextField(
+                                  value = state.smsEmailSubjectTemplate,
+                                  onValueChange = {
+                                      state = state.copy(smsEmailSubjectTemplate = it)
+                                      templateError = null
+                                  },
+                                  isError = templateError != null,
+                                  supportingText = {
+                                      Text(
+                                          templateError
+                                              ?: "* Obligatorio incluir #total; se sustituirá por el importe total.",
+                                          color = if (templateError != null) MaterialTheme.colorScheme.error else Color.Gray
+                                      )
+                                  },
+                                  shape = RoundedCornerShape(8.dp),
+                                  modifier = Modifier.fillMaxWidth()
+                              )
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          private fun SwitchRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+              Row(
+                  modifier = Modifier
+                      .fillMaxWidth()
+                      .background(Color(0xFFF8FAFC), RoundedCornerShape(8.dp))
+                      .padding(horizontal = 12.dp, vertical = 6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.SpaceBetween
+              ) {
+                  Text(label, modifier = Modifier.weight(1f).padding(end = 8.dp))
+                  Switch(checked = checked, onCheckedChange = onCheckedChange)
+              }
+          }
+          """, encoding="utf-8")
+          PYEOF
 
           gradle assembleDebug --stacktrace
+
+      - name: Preparar y verificar APK generado
+        run: |
+          APK_PATH=$(find extracted -path "*/build/outputs/apk/debug/*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "No se encontró ningún APK debug generado."
+            exit 1
+          fi
+          mkdir -p artifacts
+          cp "$APK_PATH" "artifacts/JMA-Montezuma-v0.7.1-debug.apk"
+          ls -lh artifacts/
 
       - name: Guardar APK generado
         uses: actions/upload-artifact@v4
         with:
           name: JMA-Montezuma-v0.7.1-debug
-          path: "**/build/outputs/apk/debug/*.apk"
+          path: artifacts/JMA-Montezuma-v0.7.1-debug.apk
+          if-no-files-found: error
